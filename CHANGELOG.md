@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Speed up detection post-processing 30x to 60x by decoding only the cells whose
+  objectness reaches `detect_thresh`. Results are unchanged; the full decode still
+  runs with `conf_fix = false`, `detect_thresh = 0` and YOLOv2 models.
+
 ## v1.3.0 - 2026-11-18
 
 Training (#140), backbone splitting and documentation (#141).

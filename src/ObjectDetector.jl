@@ -66,6 +66,7 @@ include("utils.jl")
                           silent=true, cfgchanges=[(:net, 1, :width, 160), (:net, 1, :height, 160)])
         batch = emptybatch(model)
         model(batch; detect_thresh=0.0, overlap_thresh=0.5)
+        model(batch; detect_thresh=0.5, overlap_thresh=0.5)
     end
 end
 
