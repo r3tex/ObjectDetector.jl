@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `ObjectDetector.metal(model; precision = Float16)`, a Metal.jl extension that
+  runs a model's convolutional trunk on the Apple GPU as one compiled MPSGraph, with
+  post-processing on the CPU. 12x to 32x faster than the CPU path on an M5 Pro.
 - Speed up detection post-processing 30x to 60x by decoding only the cells whose
   objectness reaches `detect_thresh`. Results are unchanged; the full decode still
   runs with `conf_fix = false`, `detect_thresh = 0` and YOLOv2 models.

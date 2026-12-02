@@ -36,6 +36,42 @@ the detection post-processing (`clipdetect!`, `findmax!`, `keepdetections`) as
 well as `maxpool` and `upsample`, and marks `CuArray` as slow for scalar
 indexing so the NMS path takes its batched route.
 
+## Apple silicon, for inference
+
+Load [Metal.jl](https://github.com/JuliaGPU/Metal.jl) and wrap a CPU model with
+`ObjectDetector.metal`. Its convolutional trunk then runs on the GPU as one compiled
+MPSGraph, while image preparation and post-processing stay on the CPU, which shares
+the GPU's memory:
+
+```julia
+using Metal, ObjectDetector
+yolomod = ObjectDetector.metal(YOLO.v3_416_COCO(use_gpu = false))
+batch = emptybatch(yolomod)
+batch[:, :, :, 1], padding = prepare_image(img, yolomod)
+res = yolomod(batch)
+```
+
+The trunk runs in `Float16` by default, about 1.3x to 2x faster than
+`precision = Float32`. On the bundled test images, every detection the CPU model
+made was also found in Float16, with box IoU of at least 0.999. Confidences were
+within 0.003 at `detect_thresh = 0.5` and within 0.01 at 0.25. Float32 gives the CPU
+model's detections.
+
+One image per call, the time for a whole call including post-processing and NMS, on
+an Apple M5 Pro with Julia 1.12 and AppleAccelerate loaded for the CPU rows:
+
+| Model | CPU | Metal, Float16 | Speedup |
+|:--|--:|--:|--:|
+| `v3_tiny_416_COCO` | 17.5 ms | 1.5 ms | 12x |
+| `v3_416_COCO` | 133 ms | 8.5 ms | 16x |
+| `v4_csp_512_COCO` | 355 ms | 11.2 ms | 32x |
+| `v7_416_COCO` | 209 ms | 8.1 ms | 26x |
+
+Building the whole trunk as one graph matters: running the same model's trunk
+through Flux on `MtlArray`s, one operation at a time, managed about 28 images per
+second for `v3_416_COCO`, against about 120 for the whole call here. YOLOv2 models
+are not supported.
+
 ## Apple silicon, for training
 
 Metal.jl is not one of the package's extensions, but it does not need to be for
@@ -112,21 +148,11 @@ Metal.allowscalar(false)
 The trunk, its gradient and the optimiser update all pass with scalar indexing
 disabled.
 
-!!! warning "Metal covers training, not inference"
-    The training path is generic Flux and runs on Metal. The *inference* path is
-    not covered. `ext/CUDAExt.jl` marks `CuArray` as slow for scalar indexing and
-    supplies kernels for the detection post-processing; there is no equivalent for
-    `MtlArray`, so `fast_scalar_indexing` returns `true` for it and the NMS path
-    takes its scalar route, which errors on a GPU array:
-
-    ```
-    model uses_gpu: true
-    fast_scalar_indexing(MtlArray): true
-    ERROR: Scalar indexing is disallowed.
-    ```
-
-    Build inference models with `use_gpu = false` on Apple silicon. Closing the
-    gap means a Metal extension mirroring `CUDAExt`.
+!!! tip "Use `ObjectDetector.metal` for inference"
+    A model moved to Metal with `Flux.gpu` (or built with `use_gpu = true` while
+    Metal is loaded) also runs inference, but one operation at a time. For speed,
+    build the model with `use_gpu = false` and wrap it with `ObjectDetector.metal`,
+    as described above.
 
 ### Give the input pipeline threads
 

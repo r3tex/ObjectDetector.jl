@@ -54,6 +54,12 @@ get_input_size
 `load_darknet_dataset` and `load_darknet_labels` are documented on the
 [Training](@ref training) page.
 
+## Apple GPU
+
+```@docs
+ObjectDetector.metal
+```
+
 ## Benchmarking
 
 ```@docs

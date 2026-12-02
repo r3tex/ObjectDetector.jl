@@ -27,10 +27,29 @@ be loaded first: `using BenchmarkTools, PrettyTables`.
 """
 function benchmark end
 
+"""
+    metal(model; precision = Float16)
+
+Run a YOLO model's convolutional trunk on the Apple GPU as one compiled MPSGraph,
+keeping image preparation and post-processing on the CPU. Pass a model built for the
+CPU (the default unless a GPU package is loaded with `use_gpu = true`). Requires
+Metal.jl to be loaded first: `using Metal`.
+
+`precision = Float16` is roughly twice as fast as `Float32`, at the cost of small
+differences in confidence scores. Models with batch-norm layers that were kept
+trainable, and YOLOv2 models, are not supported.
+
+The returned model shares its buffers with `model`, so don't run both at once. Calls on
+the returned model from several tasks are safe but run one at a time.
+"""
+function metal end
+
 function __init__()
     Base.Experimental.register_error_hint(MethodError) do io, exc, argtypes, kwargs
         if exc.f === benchmark
             print(io, "\nObjectDetector.benchmark requires BenchmarkTools and PrettyTables: run `using BenchmarkTools, PrettyTables` first.")
+        elseif exc.f === metal && Base.get_extension(@__MODULE__, :MetalExt) === nothing
+            print(io, "\nObjectDetector.metal requires Metal.jl: run `using Metal` first.")
         end
     end
 end

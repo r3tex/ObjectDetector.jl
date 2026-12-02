@@ -17,4 +17,5 @@ using ObjectDetector
     include("maintests.jl")
     include("trainingtests.jl")
     include("evaltests.jl")
+    Sys.isapple() && Sys.ARCH === :aarch64 && include("metaltests.jl")
 end
