@@ -878,6 +878,94 @@ function flatten_with_attributes(weights::AbstractArray, w, h, a, bo, ba)
     end
 end
 
+# Turn one output's raw predictions, a (w, h, attributes, anchors, batch) block, into
+# image-relative corner boxes and class confidences, in place.
+@views function decode_outputs!(weights, offset, scale, anchor, yolo, out, outnr, img, conf_fix)
+    sxy = out[:scale_x_y]
+    # adjust the predicted box coordinates into pixel values
+    if yolo.cfg[:output][outnr][:new_coords] == 1
+        if haskey(yolo.cfg[:output][outnr], :max_delta)
+            delta = Float32(yolo.cfg[:output][outnr][:max_delta])
+            clamp!(weights[:, :, 1:2, :, :], -delta, delta)
+        end
+        weights[:, :, 1:2, :, :] .= (weights[:, :, 1:2, :, :] .* sxy .- (sxy - 1)/2 .+ offset) .* scale
+        weights[:, :, 3:4, :, :] .= (weights[:, :, 3:4, :, :] .* sxy).^2 .* anchor
+    else
+        # Classic behavior
+        weights[:, :, 1:2, :, :] .= (σ.(weights[:, :, 1:2, :, :]) .* sxy .- (sxy - 1)/2 .+ offset) .* scale
+        weights[:, :, 3:4, :, :] .= exp.(weights[:, :, 3:4, :, :]) .* anchor
+    end
+
+    if yolo.cfg[:laststage] === :region
+        # The region layer (yolov2) applies logistic to objectness, and
+        # softmax over the class scores only when the cfg sets softmax=1;
+        # with softmax=0 darknet leaves the class scores linear
+        # (forward_region_layer)
+        weights[:, :, 5, :, :] .= σ.(weights[:, :, 5, :, :])
+        if get(yolo.cfg[:output][outnr], :softmax, 0) != 0
+            cls = weights[:, :, 6:end, :, :] # a view, via @views
+            cls .= exp.(cls .- maximum(cls, dims=3))
+            cls ./= sum(cls, dims=3)
+        end
+    elseif out[:final_conv_activation] != "logistic"
+        # Apply sigmoid to objectness (5) and class scores (6:a) ONLY if the
+        # preceding conv layer activation was NOT logistic (e.g., it was linear)
+        weights[:, :, 5:end, :, :] .= σ.(weights[:, :, 5:end, :, :])
+    end
+
+    if conf_fix
+        # post-sigmoid class confidence scores should be multiplied by the post-sigmoid box confidence score
+        # see https://github.com/openvinotoolkit/open_model_zoo/blob/master/models/public/yolo-v3-tiny-tf/README.md#original-model-1
+        weights[:, :, 6:end, :, :] .= weights[:, :, 6:end, :, :] .* weights[:, :, 5:5, :, :]
+    end
+
+    # Convert to image width & height scale (0.0-1.0)
+    weights[:, :, 1, :, :] .= weights[:, :, 1, :, :] ./ size(img, 1) #x
+    weights[:, :, 2, :, :] .= weights[:, :, 2, :, :] ./ size(img, 2) #y
+    if yolo.cfg[:laststage] === :region # indicates yolov2
+        cellsize_x, cellsize_y = (yolo.cfg[:width], yolo.cfg[:height]) ./ yolo.cfg[:gridsize]
+        weights[:, :, 3, :, :] .= (weights[:, :, 3, :, :] ./ size(img, 1)) .* cellsize_x #w
+        weights[:, :, 4, :, :] .= (weights[:, :, 4, :, :] ./ size(img, 2)) .* cellsize_y #h
+    else
+        weights[:, :, 3, :, :] .= (weights[:, :, 3, :, :] ./ size(img, 1)) #w
+        weights[:, :, 4, :, :] .= (weights[:, :, 4, :, :] ./ size(img, 2)) #h
+    end
+
+    weights[:, :, 1, :, :] .= weights[:, :, 1, :, :] .- (weights[:, :, 3, :, :] .* 0.5f0) #x1
+    weights[:, :, 2, :, :] .= weights[:, :, 2, :, :] .- (weights[:, :, 4, :, :] .* 0.5f0) #y1
+    weights[:, :, 3, :, :] .= weights[:, :, 1, :, :] .+ weights[:, :, 3, :, :] #x2
+    weights[:, :, 4, :, :] .= weights[:, :, 2, :, :] .+ weights[:, :, 4, :, :] #y2
+    return weights
+end
+
+# Decode only the cells whose objectness reaches `thresh`, returning them as columns in
+# the layout and order that the full decode and flattening would give.
+function decode_likely_cells(yolo, out, outnr, weights, img, thresh)
+    w, h, a, bo, ba = size(weights)
+    logistic = out[:final_conv_activation] == "logistic" # objectness is already a probability
+    cells = CartesianIndex{4}[]
+    @inbounds for b in 1:ba, o in 1:bo, j in 1:h, i in 1:w
+        p = weights[i, j, 5, o, b]
+        (logistic ? p : σ(p)) >= thresh && push!(cells, CartesianIndex(i, j, o, b))
+    end
+    n = length(cells)
+    cw = similar(weights, Float32, n, 1, a, 1, 1)
+    offset, scale, anchor = (similar(weights, Float32, n, 1, 2, 1, 1) for _ in 1:3)
+    @inbounds for (k, c) in enumerate(cells)
+        i, j, o, b = Tuple(c)
+        cw[k, 1, :, 1, 1] .= view(weights, i, j, :, o, b)
+        offset[k, 1, :, 1, 1] .= view(out[:offset], i, j, :, o, b)
+        scale[k, 1, :, 1, 1] .= view(out[:scale], i, j, :, o, b)
+        anchor[k, 1, :, 1, 1] .= view(out[:anchor], i, j, :, o, b)
+    end
+    decode_outputs!(cw, offset, scale, anchor, yolo, out, outnr, img, true)
+    cols = flatten_with_attributes(cw, n, 1, a, 1, 1)
+    for (k, c) in enumerate(cells)
+        cols[end, k] = c[4] # batch number
+    end
+    return cols
+end
+
 check_w_type(arr::AllocArray) = check_w_type(arr.arr)
 check_w_type(::UnsafeArray) = throw(ArgumentError("Internal error: UnsafeArray has leaked into internal buffer"))
 check_w_type(::Any) = nothing
@@ -892,7 +980,23 @@ overlap_thresh: Optionally override the maximum allowable overlap (IoU)
 show_timing::Bool=false: Show timing information for each layer
 conf_fix::Bool=true: Apply fix to the confidence score calculation. Without this the class scores are not multiplied by the box confidence score, as they should be.
 """
-function (yolo::Yolo)(img::T; detect_thresh=nothing, overlap_thresh=nothing, show_timing=false, conf_fix=true) where {T <: AbstractArray}
+(yolo::Yolo)(img::AbstractArray; kw...) = infer(forward!, yolo, img; kw...)
+
+function forward!(yolo::Yolo, img::T) where {T <: AbstractArray}
+    yolo.W[0] = img
+    for i in eachindex(yolo.chain) # each chain writes to a predefined output
+        @timeit to "layer $i" begin
+            f = yolo.chain[i]
+            out = f(yolo.W[i-1]::T)
+            check_w_type(yolo.W[i])
+            yolo.W[i] .= out
+        end
+    end
+end
+
+# `forward` must leave the raw head outputs in the model's output buffers, which the
+# post-processing below then reads and overwrites.
+function infer(forward, yolo::Yolo, img::AbstractArray; detect_thresh=nothing, overlap_thresh=nothing, show_timing=false, conf_fix=true)
     if show_timing
         enable_timer!(to)
         reset_timer!(to)
@@ -901,94 +1005,41 @@ function (yolo::Yolo)(img::T; detect_thresh=nothing, overlap_thresh=nothing, sho
     end
     @timeit to "yolo" begin
         @assert ndims(img) == 4 # width, height, channels, batchsize
-        yolo.W[0] = img
 
         # FORWARD PASS
         ##############
-        @timeit to "forward pass" for i in eachindex(yolo.chain) # each chain writes to a predefined output
-            @timeit to "layer $i" begin
-                f = yolo.chain[i]
-                out = f(yolo.W[i-1]::T)
-                check_w_type(yolo.W[i])
-                yolo.W[i] .= out
-            end
-        end
+        @timeit to "forward pass" forward(yolo, img)
 
         # PROCESSING EACH YOLO OUTPUT
         #############################
         @timeit to "post-processing" begin
             outweights = Any[]
             outnr = 0
-            @timeit to "processing outputs" @views for out in yolo.out
+            @timeit to "processing outputs" for out in yolo.out
                 outnr += 1
                 w, h, a, bo, ba = out[:size]
                 weights = reshape(yolo.W[out[:idx]], w, h, a, bo, ba)
-                sxy = out[:scale_x_y]
-                # adjust the predicted box coordinates into pixel values
-                if yolo.cfg[:output][outnr][:new_coords] == 1
-                    if haskey(yolo.cfg[:output][outnr], :max_delta)
-                        delta = Float32(yolo.cfg[:output][outnr][:max_delta])
-                        clamp!(weights[:, :, 1:2, :, :], -delta, delta)
-                    end
-                    weights[:, :, 1:2, :, :] .= (weights[:, :, 1:2, :, :] .* sxy .- (sxy - 1)/2 .+ out[:offset]) .* out[:scale]
-                    weights[:, :, 3:4, :, :] .= (weights[:, :, 3:4, :, :] .* sxy).^2 .* out[:anchor]
-                else
-                    # Classic behavior
-                    weights[:, :, 1:2, :, :] .= (σ.(weights[:, :, 1:2, :, :]) .* sxy .- (sxy - 1)/2 .+ out[:offset]) .* out[:scale]
-                    weights[:, :, 3:4, :, :] .= exp.(weights[:, :, 3:4, :, :]) .* out[:anchor]
-                end
-
-                if yolo.cfg[:laststage] === :region
-                    # The region layer (yolov2) applies logistic to objectness, and
-                    # softmax over the class scores only when the cfg sets softmax=1;
-                    # with softmax=0 darknet leaves the class scores linear
-                    # (forward_region_layer)
-                    weights[:, :, 5, :, :] .= σ.(weights[:, :, 5, :, :])
-                    if get(yolo.cfg[:output][outnr], :softmax, 0) != 0
-                        cls = weights[:, :, 6:end, :, :] # a view, via the enclosing @views
-                        cls .= exp.(cls .- maximum(cls, dims=3))
-                        cls ./= sum(cls, dims=3)
-                    end
-                elseif out[:final_conv_activation] != "logistic"
-                    # Apply sigmoid to objectness (5) and class scores (6:a) ONLY if the
-                    # preceding conv layer activation was NOT logistic (e.g., it was linear)
-                    weights[:, :, 5:end, :, :] .= σ.(weights[:, :, 5:end, :, :])
-                end
-
-                if conf_fix
-                    # post-sigmoid class confidence scores should be multiplied by the post-sigmoid box confidence score
-                    # see https://github.com/openvinotoolkit/open_model_zoo/blob/master/models/public/yolo-v3-tiny-tf/README.md#original-model-1
-                    weights[:, :, 6:end, :, :] .= weights[:, :, 6:end, :, :] .* weights[:, :, 5:5, :, :]
-                end
-
-                # Convert to image width & height scale (0.0-1.0)
-                weights[:, :, 1, :, :] .= weights[:, :, 1, :, :] ./ size(img, 1) #x
-                weights[:, :, 2, :, :] .= weights[:, :, 2, :, :] ./ size(img, 2) #y
-                if yolo.cfg[:laststage] === :region # indicates yolov2
-                    cellsize_x, cellsize_y = (yolo.cfg[:width], yolo.cfg[:height]) ./ yolo.cfg[:gridsize]
-                    weights[:, :, 3, :, :] .= (weights[:, :, 3, :, :] ./ size(img, 1)) .* cellsize_x #w
-                    weights[:, :, 4, :, :] .= (weights[:, :, 4, :, :] ./ size(img, 2)) .* cellsize_y #h
-                else
-                    weights[:, :, 3, :, :] .= (weights[:, :, 3, :, :] ./ size(img, 1)) #w
-                    weights[:, :, 4, :, :] .= (weights[:, :, 4, :, :] ./ size(img, 2)) #h
-                end
-
-                weights[:, :, 1, :, :] .= weights[:, :, 1, :, :] .- (weights[:, :, 3, :, :] .* 0.5f0) #x1
-                weights[:, :, 2, :, :] .= weights[:, :, 2, :, :] .- (weights[:, :, 4, :, :] .* 0.5f0) #y1
-                weights[:, :, 3, :, :] .= weights[:, :, 1, :, :] .+ weights[:, :, 3, :, :] #x2
-                weights[:, :, 4, :, :] .= weights[:, :, 2, :, :] .+ weights[:, :, 4, :, :] #y2
-
-                # add 4 additional attributes for post-inference analysis. After findmax!
-                # below they hold: (unused), best class confidence (end-2),
-                # best class index (end-1), batch number (end)
-                weights = flatten_with_attributes(weights, w, h, a, bo, ba)
-
-                npercol = w * h * bo # columns are ordered (w, h, bo, ba), so batches are contiguous
-                for batch in 1:ba
-                    weights[end, (batch-1)*npercol+1:batch*npercol] .= batch # write batchnumber to the last attribute row
-                end
-
                 detect_thresh = Float32(@something detect_thresh out[:truth_thresh])
+
+                # With the confidence fix, a class confidence is the objectness times a
+                # class probability of at most 1. So a cell whose objectness is below the
+                # threshold can never be kept, and only the other cells need decoding.
+                if conf_fix && detect_thresh > 0 && yolo.cfg[:laststage] === :yolo && fast_scalar_indexing(weights)
+                    weights = decode_likely_cells(yolo, out, outnr, weights, img, detect_thresh)
+                else
+                    decode_outputs!(weights, out[:offset], out[:scale], out[:anchor], yolo, out, outnr, img, conf_fix)
+
+                    # add 4 additional attributes for post-inference analysis. After findmax!
+                    # below they hold: (unused), best class confidence (end-2),
+                    # best class index (end-1), batch number (end)
+                    weights = flatten_with_attributes(weights, w, h, a, bo, ba)
+
+                    npercol = w * h * bo # columns are ordered (w, h, bo, ba), so batches are contiguous
+                    for batch in 1:ba
+                        weights[end, (batch-1)*npercol+1:batch*npercol] .= batch # write batchnumber to the last attribute row
+                    end
+                end
+
                 findmax!(weights)
                 clipdetect!(weights, detect_thresh) # set all detections below conf-thresh to zero
                 push!(outweights, weights)

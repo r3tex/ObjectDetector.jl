@@ -201,6 +201,27 @@ end
     @test size(out_def, 2) == 2 # hard NMS suppresses the overlapped box outright
 end
 
+@testset "Decoding only likely cells" begin
+    # v4-tiny scales box centres (scale_x_y); v7-tiny has new_coords and a logistic head
+    @testset "$cfgfile" for cfgfile in ("yolov4-tiny.cfg", "yolov7-tiny.cfg")
+        yolomod = YOLO.Yolo(joinpath(YOLO.models_dir(), cfgfile), nothing, 2; silent = true, use_gpu = false, disallow_bumper = true,
+                            cfgchanges = [(:net, 1, :width, 160), (:net, 1, :height, 160)])
+        batch = rand(Float32, size(emptybatch(yolomod)))
+        YOLO.forward!(yolomod, batch)
+        for (outnr, out) in enumerate(yolomod.out)
+            w, h, a, bo, ba = out[:size]
+            raw = reshape(Array(yolomod.W[out[:idx]]), w, h, a, bo, ba)
+            full = YOLO.decode_outputs!(copy(raw), out[:offset], out[:scale], out[:anchor], yolomod, out, outnr, batch, true)
+            full = YOLO.flatten_with_attributes(full, w, h, a, bo, ba)
+            full[end, :] .= repeat(1:ba, inner = w * h * bo)
+            # the median objectness, so that about half the cells are kept, one exactly at the threshold
+            thresh = sort(full[5, :])[end ÷ 2]
+            pruned = YOLO.decode_likely_cells(yolomod, out, outnr, copy(raw), batch, thresh)
+            @test isequal(pruned, full[:, full[5, :] .>= thresh])
+        end
+    end
+end
+
 @testset "Custom cfg's" begin
     @testset "max_stride" begin
         mdir = ObjectDetector.YOLO.models_dir()
