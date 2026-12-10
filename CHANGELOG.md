@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 - 2026-12-09
+
+Metal inference and faster post-processing (#148).
 
 - Add `ObjectDetector.metal(model; precision = Float16)`, a Metal.jl extension that
   runs a model's convolutional trunk on the Apple GPU as one compiled MPSGraph, with
@@ -8,6 +10,7 @@
 - Speed up detection post-processing 30x to 60x by decoding only the cells whose
   objectness reaches `detect_thresh`. Results are unchanged; the full decode still
   runs with `conf_fix = false`, `detect_thresh = 0` and YOLOv2 models.
+- Allow Metal.jl 1.13 (#149).
 
 ## v1.3.0 - 2026-11-18
 
